@@ -68,7 +68,7 @@ const (
 	PluginId20    = "20"
 	PluginName20  = "openshift-conformance-validated"
 	PluginAlias20 = "20-openshift-conformance-validated"
-	PluginSuite20 = "openshift/conformance"
+	PluginSuite20 = "openshift/conformance/parallel"
 
 	PluginId80    = "80"
 	PluginName80  = "openshift-tests-replay"
@@ -80,8 +80,9 @@ const (
 	PluginAlias99 = "99-openshift-artifacts-collector"
 	PluginSuite99 = "all"
 
-	ExecModeDefault = "default"
-	ExecModeUpgrade = "upgrade"
+	ExecModeDefault      = "default"
+	ExecModeUpgrade      = "upgrade"
+	ExecModeDisconnected = "disconnected"
 )
 
 // Plugin represents the plugin service.
@@ -143,6 +144,9 @@ func NewPlugin(name string) (*Plugin, error) {
 	case PluginName20, PluginAlias20:
 		p.id = PluginId20
 		p.SuiteName = PluginSuite20
+		if suiteName := p.getSuiteName(PluginId20); suiteName != "" {
+			p.SuiteName = suiteName
+		}
 		p.BlockerPlugins = []*Plugin{{name: PluginName10}}
 		p.OTRunner = NewOpenShiftRunCommand("run", p.SuiteName)
 		p.Timeout = 4 * time.Hour
@@ -235,7 +239,7 @@ func pluginIDByName(name string) string {
 func inactiveInWorkflowReason(id, execMode string) string {
 	switch id {
 	case PluginId05:
-		if execMode == ExecModeDefault {
+		if execMode == ExecModeDefault || execMode == ExecModeDisconnected {
 			return fmt.Sprintf("upgrade plugin inactive in non-upgrade workflow (ExecMode=%s)", execMode)
 		}
 	case PluginId10, PluginId20:
@@ -250,14 +254,69 @@ func inactiveInWorkflowReason(id, execMode string) string {
 func (p *Plugin) getSuiteName(id string) string {
 	switch id {
 	case PluginId10:
-		// Try to get from DEFAULT_SUITE_NAME, otherwise set const
 		suiteName := os.Getenv("DEFAULT_SUITE_NAME")
 		if suiteName == "" {
 			return PluginSuite10
 		}
 		return suiteName
+	case PluginId20:
+		suiteName := os.Getenv("DEFAULT_SUITE_NAME")
+		if suiteName == "" {
+			return PluginSuite20
+		}
+		return suiteName
 	}
 	return ""
+}
+
+// LoadEnv load dynamic configuration from environment for plugin variation.
+func (p *Plugin) LoadEnv() error {
+	// Set top level env vars from config
+	// TODO move env vars discovery to a separate function
+
+	// RUN_MODE selects the workflow. Resolved first: the provider
+	// configuration depends on whether the disconnected workflow is active.
+	envRunMode := os.Getenv("RUN_MODE")
+	if len(envRunMode) > 0 {
+		switch envRunMode {
+		case ExecModeUpgrade:
+			p.ExecMode = ExecModeUpgrade
+		case ExecModeDisconnected:
+			p.ExecMode = ExecModeDisconnected
+		case "normal":
+			p.ExecMode = ExecModeDefault
+		default:
+			p.ExecMode = ExecModeDefault
+		}
+	}
+
+	// OPCT-512: TEST_PROVIDER carries the openshift-tests --provider
+	// configuration, resolved by the opct CLI and delivered through the
+	// plugins-config ConfigMap. The CLI is the single source: it already
+	// decides which platforms get an explicit provider (OPCT-357) and merges
+	// Disconnected:true for the disconnected workflow, so nothing is derived
+	// here. openshift-tests reads the same variable as its --provider default,
+	// which keeps the dry-run suite inventory consistent with what is executed.
+	if provider := os.Getenv("TEST_PROVIDER"); len(provider) > 0 && p.OTRunner != nil {
+		p.OTRunner.Provider = provider
+	}
+
+	// MIRROR_IMAGE_REPOSITORY is used in disconnected/mirrored environments
+	envMirror := os.Getenv("MIRROR_IMAGE_REPOSITORY")
+	if len(envMirror) > 0 {
+		if p.OTRunner != nil {
+			p.OTRunner.FromRepository = envMirror
+		}
+	}
+
+	envUpgradeRelease := os.Getenv("UPGRADE_RELEASES")
+	if p.ExecMode == ExecModeUpgrade && len(envUpgradeRelease) > 0 {
+		if p.OTRunner != nil {
+			p.OTRunner.ToImage = envUpgradeRelease
+		}
+	}
+
+	return nil
 }
 
 // Initialize resolve all dependencies before running the plugin.
@@ -282,49 +341,6 @@ func (p *Plugin) Initialize() error {
 	}
 	p.clientKube = kcli
 	p.clientSonobuoy = sbcli
-
-	// OPCT-357: set the openshift-tests provider flag for platforms that
-	// require it, so tests configured to skip on that platform are ignored
-	// instead of scheduled as known failures.
-	if p.OTRunner != nil {
-		provider, err := p.getClusterProvider()
-		if err != nil {
-			log.Warnf("unable to detect the cluster platform, not setting the provider flag: %v", err)
-		} else if provider != "" {
-			p.OTRunner.Provider = provider
-			log.Infof("Cluster platform requires provider flag: setting openshift-tests --provider=%q", provider)
-		}
-	}
-
-	// Set top level env vars from config
-	// TODO move env vars discovery to a separate function
-
-	// MIRROR_IMAGE_REPOSITORY is used in disconnected/mirrored environments
-	envMirror := os.Getenv("MIRROR_IMAGE_REPOSITORY")
-	if len(envMirror) > 0 {
-		if p.OTRunner != nil {
-			p.OTRunner.FromRepository = envMirror
-		}
-	}
-
-	// UPGRADE_RELEASES is used to upgrade the cluster
-	envRunMode := os.Getenv("RUN_MODE")
-	if len(envRunMode) > 0 {
-		switch envRunMode {
-		case ExecModeUpgrade:
-			p.ExecMode = ExecModeUpgrade
-		case "normal":
-			p.ExecMode = ExecModeDefault
-		default:
-			p.ExecMode = ExecModeDefault
-		}
-	}
-	envUpgradeRelease := os.Getenv("UPGRADE_RELEASES")
-	if p.ExecMode == ExecModeUpgrade && len(envUpgradeRelease) > 0 {
-		if p.OTRunner != nil {
-			p.OTRunner.ToImage = envUpgradeRelease
-		}
-	}
 
 	if p.id == PluginId99 {
 		// TODO extract the results
@@ -648,43 +664,6 @@ func (p *Plugin) RunReportProgress() {
 			log.Infof(">> Preliminary summary: %s", p.Progress.GetTotalCountersString())
 		}
 	}()
-}
-
-// getClusterProvider returns the value for the openshift-tests --provider
-// flag when the cluster's infrastructure platform requires one. Currently
-// only platform type External sets a provider (OPCT-357); on other platforms
-// an empty string is returned and openshift-tests auto-discovers the
-// provider from the cluster.
-func (p *Plugin) getClusterProvider() (string, error) {
-	restConfig, err := CreateKubeRestConfig()
-	if err != nil {
-		return "", fmt.Errorf("creating rest config: %w", err)
-	}
-	oc, err := occlient.NewForConfig(restConfig)
-	if err != nil {
-		return "", fmt.Errorf("creating config client: %w", err)
-	}
-	// Bound the detection so a hanging API server cannot block the plugin
-	// initialization; on timeout the provider flag is skipped with a warning.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	infra, err := oc.ConfigV1().Infrastructures().Get(ctx, "cluster", kmmetav1.GetOptions{})
-	if err != nil {
-		return "", fmt.Errorf("reading infrastructure cluster: %w", err)
-	}
-	// Prefer status.platformStatus.type, falling back to spec.platformSpec.type
-	// (the field platform.sh uses) when status is not yet populated.
-	platform := ""
-	if infra.Status.PlatformStatus != nil {
-		platform = string(infra.Status.PlatformStatus.Type)
-	}
-	if platform == "" {
-		platform = string(infra.Spec.PlatformSpec.Type)
-	}
-	if strings.EqualFold(platform, "external") {
-		return `{"type":"external"}`, nil
-	}
-	return "", nil
 }
 
 // RunReportProgressUpgrade reports the upgrade progress to aggregator API.
