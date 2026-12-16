@@ -130,6 +130,92 @@ if [[ "${RUN_MODE:-}" == "upgrade" ]]; then
     fi
 fi
 
+# OPCT-512: trust the mirror registry CA for release payload extraction.
+#
+# WHY THIS EXISTS: openshift-tests (backed by OTE) runs INSIDE the target
+# cluster — in the disconnected environment — while CI step pods run in
+# the connected build farm. This split is an OPCT design choice: we pay
+# this cost to bring the automation to the partner cluster. The CA trust
+# and payload override below bridge that gap.
+#
+# On disconnected clusters the CLI redirects the openshift-tests external
+# binary extraction to a mirrored payload (EXTENSIONS_PAYLOAD_OVERRIDE).
+# Mirror registries commonly use a self-signed CA, published in the
+# cluster's image.config additionalTrustedCA ConfigMap (the documented
+# procedure for disconnected mirrors). The extraction runs as
+# `oc image extract` subprocesses spawned by openshift-tests, which verify
+# TLS against the system pool; Go tools honor SSL_CERT_FILE, so point it at
+# the system bundle plus the mirror CA.
+# OPCT_COMPONENT_OVERRIDES holds per-component EXTENSIONS_PAYLOAD_OVERRIDE
+# entries (tag names contain hyphens, invalid in shell identifiers, so
+# they are passed to openshift-tests with `env` instead of `export`).
+OPCT_COMPONENT_OVERRIDES=()
+if [[ -n "${EXTENSIONS_PAYLOAD_OVERRIDE:-}" ]]; then
+    MIRROR_CA_DIR=/tmp/mirror-ca
+    CA_CM_NAME=$(/usr/bin/oc get image.config cluster -o jsonpath='{.spec.additionalTrustedCA.name}' 2>/dev/null) || CA_CM_NAME=""
+    if [[ -n "${CA_CM_NAME}" ]]; then
+        echo "OPCT-512: fetching mirror registry CA from configmap ${CA_CM_NAME}"
+        if /usr/bin/oc extract "configmap/${CA_CM_NAME}" -n openshift-config --to="${MIRROR_CA_DIR}" --confirm >/dev/null 2>&1 \
+            && compgen -G "${MIRROR_CA_DIR}/*" > /dev/null; then
+            if [[ -f /etc/pki/tls/certs/ca-bundle.crt ]]; then
+                cat /etc/pki/tls/certs/ca-bundle.crt "${MIRROR_CA_DIR}"/* > /tmp/mirror-ca-bundle.crt
+            else
+                cat "${MIRROR_CA_DIR}"/* > /tmp/mirror-ca-bundle.crt
+            fi
+            export SSL_CERT_FILE=/tmp/mirror-ca-bundle.crt
+            echo "OPCT-512: SSL_CERT_FILE set to ${SSL_CERT_FILE}"
+        else
+            echo "OPCT-512: WARNING: failed to extract mirror registry CA; payload extraction may fail on TLS verification"
+        fi
+    else
+        echo "OPCT-512: WARNING: no additionalTrustedCA configured; assuming the mirror registry CA is already trusted"
+    fi
+
+    # OPCT-512: rewrite the payload's component pullspecs to the mirror.
+    #
+    # `oc adm release mirror` does not rewrite image-references inside the
+    # mirrored release image - it relies on ICSP, which only the container
+    # runtime on the nodes honors. openshift-tests extracts external test
+    # binaries from the component images with `oc image extract`, a plain
+    # registry client that ignores ICSP, so every component pullspec would
+    # still point at the original (unreachable) registry.
+    #
+    # The ext framework supports per-component overrides through
+    # EXTENSIONS_PAYLOAD_OVERRIDE_<tag> environment variables (applied to
+    # the image-references it reads). The mirror created by
+    # `oc adm release mirror` preserves digests, so each component can be
+    # redirected to the same repository as the override release image by
+    # digest. Read the image-references from the mirrored release and
+    # collect one override per tag.
+    #
+    # Tag names contain hyphens, which are not valid in shell variable
+    # identifiers: `export` rejects them. Go's os.Getenv has no such
+    # restriction, so the overrides are stored as NAME=value strings and
+    # injected into the openshift-tests processes with `env`.
+    OVERRIDE_REPO="${EXTENSIONS_PAYLOAD_OVERRIDE%:*}"
+    OVERRIDE_REPO="${OVERRIDE_REPO%@sha256*}"
+    REGISTRY_AUTH_FILE=""
+    if /usr/bin/oc extract secret/pull-secret -n openshift-config --to=/tmp --confirm >/dev/null 2>&1; then
+        REGISTRY_AUTH_FILE="/tmp/.dockerconfigjson"
+    fi
+    RELEASE_INFO_JSON=$(timeout 300 /usr/bin/oc adm release info "${EXTENSIONS_PAYLOAD_OVERRIDE}" \
+        ${REGISTRY_AUTH_FILE:+-a "${REGISTRY_AUTH_FILE}"} -o json 2>/dev/null) || RELEASE_INFO_JSON=""
+    if [[ -n "${RELEASE_INFO_JSON}" ]] && command -v jq > /dev/null 2>&1; then
+        OPCT_COMPONENT_OVERRIDES=()
+        while IFS=$'\t' read -r tag_name component_digest; do
+            [[ -n "${tag_name}" && -n "${component_digest}" ]] || continue
+            OPCT_COMPONENT_OVERRIDES+=("EXTENSIONS_PAYLOAD_OVERRIDE_${tag_name}=${OVERRIDE_REPO}@${component_digest}")
+        done < <(echo "${RELEASE_INFO_JSON}" | jq -r \
+            '.references.spec.tags[]? | select(.from != null and .from.name != null) | "\(.name)\t\(.from.name | sub("^.*@"; ""))"')
+        echo "OPCT-512: collected ${#OPCT_COMPONENT_OVERRIDES[@]} component overrides to ${OVERRIDE_REPO}"
+        if [[ ${#OPCT_COMPONENT_OVERRIDES[@]} -eq 0 ]]; then
+            echo "OPCT-512: WARNING: no component tags found in ${EXTENSIONS_PAYLOAD_OVERRIDE}; component extraction may target the original registry"
+        fi
+    else
+        echo "OPCT-512: WARNING: unable to read image-references from ${EXTENSIONS_PAYLOAD_OVERRIDE}; component extraction may target the original registry"
+    fi
+fi
+
 # OPCT-457: Embed CA data inline in kubeconfig to match
 # CI/ci-operator behavior. oc login stores the CA as a file
 # reference, but CI produces kubeconfigs with inline
@@ -233,12 +319,12 @@ JUNITEOF
         else
             echo "Warning: Extracted test list is empty, falling back to default suite"
             # shellcheck disable=SC2086
-            ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} --dry-run -o ${CTRL_SUITE_LIST} >${CTRL_SUITE_LIST}.log
+            env "${OPCT_COMPONENT_OVERRIDES[@]}" ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} --dry-run -o ${CTRL_SUITE_LIST} >${CTRL_SUITE_LIST}.log
         fi
     else
         echo "Gathering suite list for plugin ${PLUGIN_NAME:-} (stdin is redirected to ${CTRL_SUITE_LIST}.log)"
         # shellcheck disable=SC2086
-        ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} --dry-run -o ${CTRL_SUITE_LIST} >${CTRL_SUITE_LIST}.log
+        env "${OPCT_COMPONENT_OVERRIDES[@]}" ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} --dry-run -o ${CTRL_SUITE_LIST} >${CTRL_SUITE_LIST}.log
     fi
 else
     echo "Skipping suite list for plugin ${PLUGIN_NAME:-}"
@@ -258,7 +344,7 @@ while true;
 do
     if [[ -f ${CTRL_START_SCRIPT} ]];
     then
-        chmod u+x $CTRL_START_SCRIPT && cat $CTRL_START_SCRIPT && $CTRL_START_SCRIPT;
+        chmod u+x $CTRL_START_SCRIPT && cat $CTRL_START_SCRIPT && env "${OPCT_COMPONENT_OVERRIDES[@]}" $CTRL_START_SCRIPT;
         break;
     fi
     echo "$(date) ${msg}";
