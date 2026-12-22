@@ -73,6 +73,19 @@ if [[ -z "${UPGRADE_RELEASES:-}" ]]; then
     echo "OPCT-432: UPGRADE_RELEASES resolved from configmap: '${UPGRADE_RELEASES:-unset}'"
 fi
 
+# On a disconnected upgrade the ext-binary provider extracts component
+# images from the release payload referenced by ClusterVersion, which
+# points at the original (unreachable) registry. The upgrade target is
+# already mirrored by the workflow (cucushift-upgrade-mirror-images-by-oc-adm),
+# and UPGRADE_RELEASES holds that mirrored pullspec: derive the extensions
+# payload override from it so the component-override collection below and
+# the env wrappers around openshift-tests apply to the upgrade plugin the
+# same way they already do for the conformance plugins.
+if [[ -z "${EXTENSIONS_PAYLOAD_OVERRIDE:-}" ]] && [[ "${RUN_MODE:-}" == "upgrade" ]] && [[ -n "${UPGRADE_RELEASES:-}" ]]; then
+    export EXTENSIONS_PAYLOAD_OVERRIDE="${UPGRADE_RELEASES}"
+    echo "OPCT-519: upgrade mode: deriving EXTENSIONS_PAYLOAD_OVERRIDE from UPGRADE_RELEASES ('${UPGRADE_RELEASES}')"
+fi
+
 opct_workflow_skip_plugin() {
     local reason="$1"
     echo "OPCT-432: Skipping plugin ${PLUGIN_NAME:-unknown} - ${reason}"
@@ -212,6 +225,21 @@ if [[ -n "${EXTENSIONS_PAYLOAD_OVERRIDE:-}" ]]; then
             echo "OPCT-512: WARNING: no component tags found in ${EXTENSIONS_PAYLOAD_OVERRIDE}; component extraction may target the original registry"
         fi
     else
+        if [[ "${RUN_MODE:-}" == "upgrade" ]]; then
+            # On upgrade the override comes from UPGRADE_RELEASES: if the
+            # payload cannot be read the external binary extraction would
+            # hang against the unreachable original registry and surface
+            # as an opaque timeout much later. Partners following the
+            # disconnected installation guide must point the upgrade at a
+            # mirror reachable from the cluster, so fail fast with the
+            # actionable message instead.
+            echo "ERROR: unable to read the upgrade target payload ${UPGRADE_RELEASES:-}."
+            echo "On disconnected environments the upgrade target must be mirrored to a registry"
+            echo "reachable from the cluster - see the upgrade section of the disconnected"
+            echo "installation guide:"
+            echo "https://redhat-openshift-ecosystem.github.io/opct/guides/cluster-validation/installation-disconnected/"
+            exit 1
+        fi
         echo "OPCT-512: WARNING: unable to read image-references from ${EXTENSIONS_PAYLOAD_OVERRIDE}; component extraction may target the original registry"
     fi
 fi
@@ -244,7 +272,7 @@ then
 elif [[ "${PLUGIN_NAME:-}" == "openshift-cluster-upgrade" ]] && [[ "${RUN_MODE:-}" == "upgrade" ]]; then
     echo "Gathering suite list for upgrade plugin ${PLUGIN_NAME:-}"
     # shellcheck disable=SC2086
-    ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} \
+    env "${OPCT_COMPONENT_OVERRIDES[@]}" ${CMD_OTESTS} ${OT_RUN_COMMAND:-run} ${SUITE_NAME:-${DEFAULT_SUITE_NAME-}} \
         --to-image "${UPGRADE_RELEASES-}" \
         --dry-run -o ${CTRL_SUITE_LIST}
 
